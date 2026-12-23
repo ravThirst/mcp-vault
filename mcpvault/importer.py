@@ -3,6 +3,7 @@
 import json
 import os
 import re
+from urllib.parse import urlsplit
 
 from . import clients, model
 
@@ -15,6 +16,8 @@ _WINDOWS_KEYS = ("WINDOWS_MCP_HOSTS", "WINDOWS_MCP_HOSTS_FILE", "WINDOWS_HOST", 
 _MIKROTIK_KEYS = ("MIKROTIK_HOST", "MIKROTIK_USERNAME", "MIKROTIK_PASSWORD", "MIKROTIK_PORT",
                   "MIKROTIK_KEY_FILENAME", "MIKROTIK_INVENTORY", "MIKROTIK_INVENTORY_FILE")
 _UBUNTU_KEYS = ("UBUNTU_MCP_HOSTS", "UBUNTU_MCP_HOSTS_FILE")
+_INVENTORY_HOSTS_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_]*)_MCP_HOSTS$")
+_INVENTORY_FILE_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_]*)_MCP_HOSTS_FILE$")
 
 
 def _truthy(v) -> bool:
@@ -157,6 +160,172 @@ def _ubuntu(name: str, env: dict, command: str, args: list) -> tuple[list[dict],
     return hosts, warnings
 
 
+def _is_placeholder(value: str) -> bool:
+    s = value.strip()
+    return len(s) >= 3 and s.startswith("<") and s.endswith(">")
+
+
+def _sanitize_host_env(name: str) -> str:
+    return re.sub(r"[^A-Za-z0-9]+", "_", name.upper()).strip("_")
+
+
+def _find_inventory_prefix(env: dict) -> str | None:
+    for key, val in env.items():
+        m = _INVENTORY_HOSTS_RE.match(key)
+        if m and val:
+            return m.group(1)
+    for key, val in env.items():
+        m = _INVENTORY_FILE_RE.match(key)
+        if m and val:
+            return m.group(1)
+    for key in env:
+        m = _INVENTORY_HOSTS_RE.match(key) or _INVENTORY_FILE_RE.match(key)
+        if m:
+            return m.group(1)
+    return None
+
+
+def _normalize_inventory_address(raw_host: str, raw_port) -> tuple[str, int | str]:
+    host = str(raw_host or "").strip()
+    port = raw_port if raw_port not in (None, "") else ""
+    if "://" in host:
+        try:
+            parsed = urlsplit(host)
+            parsed_port = parsed.port
+        except ValueError:
+            return host, port
+        scheme = parsed.scheme.lower()
+        if port == "":
+            if parsed_port is not None:
+                port = parsed_port
+            elif scheme == "https":
+                port = 443
+            elif scheme == "http":
+                port = 80
+        if scheme == "https" and parsed.hostname and not parsed.query and not parsed.fragment and parsed.path in ("", "/"):
+            host = parsed.hostname
+    return host, port
+
+
+def _resolve_inventory_secret(
+    prefix: str,
+    host_name: str,
+    it: dict,
+    env: dict,
+    consumed: set[str],
+    warnings: list[str],
+) -> tuple[str, str]:
+    for field, default_user in (
+        ("password", "api-key"),
+        ("api_key", "api-key"),
+        ("api_token", "api-token"),
+        ("token", "api-token"),
+    ):
+        val = str(it.get(field) or "").strip()
+        if val:
+            if _is_placeholder(val):
+                warnings.append(
+                    f"Host {host_name!r} has a placeholder in '{field}'; enter the real credential in Hosts -> Edit after importing"
+                )
+                return "", default_user
+            return val, default_user
+    if str(it.get("key_file") or "").strip():
+        return "", "api-key"
+
+    candidates: list[tuple[str, str]] = []
+    sanitized = _sanitize_host_env(host_name)
+    if sanitized:
+        candidates.extend([
+            (f"{prefix}_API_KEY_{sanitized}", "api-key"),
+            (f"{prefix}_API_TOKEN_{sanitized}", "api-token"),
+            (f"{prefix}_TOKEN_{sanitized}", "api-token"),
+        ])
+    candidates.extend([
+        (f"{prefix}_API_KEY", "api-key"),
+        (f"{prefix}_API_TOKEN", "api-token"),
+        (f"{prefix}_TOKEN", "api-token"),
+    ])
+    for env_key, default_user in candidates:
+        if env_key in env:
+            consumed.add(env_key)
+            val = str(env[env_key] or "").strip()
+            if not val:
+                continue
+            if _is_placeholder(val):
+                warnings.append(
+                    f"{env_key} contains a placeholder; enter the real credential in Hosts -> Edit after importing"
+                )
+                return "", default_user
+            return val, default_user
+    return "", "api-key"
+
+
+def _inventory(name: str, prefix: str, env: dict) -> tuple[list[dict], set[str], list[str]]:
+    inv_var = f"{prefix}_MCP_HOSTS"
+    file_var = f"{prefix}_MCP_HOSTS_FILE"
+    consumed = {inv_var, file_var}
+    warnings: list[str] = []
+    data = None
+    if env.get(inv_var):
+        try:
+            data = json.loads(env[inv_var])
+        except json.JSONDecodeError:
+            warnings.append(f"Could not parse {inv_var} as JSON; add hosts by hand")
+            data = []
+    elif env.get(file_var):
+        path = os.path.expanduser(env[file_var])
+        try:
+            with open(path, encoding="utf-8-sig") as fh:
+                data = json.load(fh)
+            warnings.append(f"{path} still holds plaintext credentials; delete it once the vault works")
+        except (OSError, json.JSONDecodeError):
+            warnings.append(f"Could not read the host inventory {path}; add hosts by hand")
+            data = []
+    if isinstance(data, dict):
+        data = data.get("hosts", [])
+    hosts: list[dict] = []
+    for it in (data if isinstance(data, list) else []):
+        if not isinstance(it, dict):
+            continue
+        raw_host = str(it.get("host") or "").strip()
+        if not raw_host:
+            warnings.append(f"Skipped an entry in {inv_var} without a 'host' address")
+            continue
+        address, port = _normalize_inventory_address(raw_host, it.get("port"))
+        host_name = str(it.get("name") or address or name).strip()
+        raw_kind = str(it.get("kind") or "other").strip().lower()
+        kind = raw_kind if raw_kind in model.HOST_KINDS else "other"
+        key = str(it.get("key_file") or "").strip()
+        raw_proto = str(it.get("protocol") or "").strip().lower()
+        if kind == "windows":
+            protocol = raw_proto if raw_proto in ("ssh", "winrm", "agent") else ("ssh" if key else "winrm")
+        else:
+            protocol = "ssh"
+        pw, default_user = _resolve_inventory_secret(prefix, host_name, it, env, consumed, warnings)
+        username = str(it.get("username") or "").strip()
+        if protocol != "agent" and not username:
+            username = default_user
+        sudo = str(it.get("sudo_password") or "")
+        raw_ro = it.get("readonly", False)
+        readonly = raw_ro if isinstance(raw_ro, bool) else _truthy(raw_ro)
+        hosts.append({
+            "name": host_name,
+            "kind": kind,
+            "address": address,
+            "port": port,
+            "protocol": protocol,
+            "use_ssl": bool(it.get("use_ssl")) and kind == "windows" and protocol == "winrm",
+            "username": username,
+            "auth": "key" if key and protocol == "ssh" and not pw else "password",
+            "key_path": key,
+            "password": pw,
+            "sudo_password": "" if sudo == pw else sudo,
+            "readonly": readonly,
+            "description": str(it.get("description") or ""),
+        })
+    return hosts, consumed, list(dict.fromkeys(warnings))
+
+
 def _looks_like_windows_mcp(haystack: str) -> bool:
     return "windows-mcp" in haystack or "windows_mcp" in haystack
 
@@ -166,7 +335,7 @@ def _analyse(name: str, entry: dict) -> dict:
     args = [str(a) for a in entry.get("args") or []]
     raw_env = entry.get("env")
     env = {str(k): str(v) for k, v in raw_env.items()} if isinstance(raw_env, dict) else {}
-    prop = {"id": name, "template": "generic", "command": command, "args": args, "cwd": entry.get("cwd", ""),
+    prop = {"id": name, "template": "generic", "inventory_env": "", "command": command, "args": args, "cwd": entry.get("cwd", ""),
             "hosts": [], "env": {}, "secret_env": {}, "warnings": [], "supported": True}
 
     if entry.get("url") or entry.get("type") in ("http", "sse"):
@@ -186,6 +355,17 @@ def _analyse(name: str, entry: dict) -> dict:
     elif any(k in env for k in _UBUNTU_KEYS) or "ubuntu-mcp" in haystack:
         prop["template"], consumed = "ubuntu-mcp", _UBUNTU_KEYS
         prop["hosts"], w = _ubuntu(name, env, command, args)
+    elif (inv_prefix := _find_inventory_prefix(env)) is not None:
+        inv_hosts, inv_consumed, w = _inventory(name, inv_prefix, env)
+        if inv_hosts:
+            prop["template"] = "inventory"
+            prop["inventory_env"] = f"{inv_prefix}_MCP_HOSTS"
+            prop["hosts"] = inv_hosts
+            consumed = tuple(inv_consumed)
+        else:
+            w.append(
+                f"No valid hosts found in {inv_prefix}_MCP_HOSTS / {inv_prefix}_MCP_HOSTS_FILE; imported as generic"
+            )
     else:
         w = []
         if "WINDOWS_HOST" in env:

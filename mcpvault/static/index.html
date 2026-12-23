@@ -837,6 +837,7 @@ async function viewImport(view) {
       h("div", { class: "mono small", style: "overflow-wrap:anywhere" }, [p.command, ...p.args].join(" ")),
       p.hosts.length ? h("div", {}, p.hosts.map((x) => h("div", { class: "small" }, h("b", {}, x.name), h("span", { class: "mono muted" }, `  ${x.username ? x.username + "@" : ""}${x.address}:${x.port || "default"}`),
         x.has_password ? h("span", { class: "tag ok", style: "margin-left:6px" }, x.protocol === "agent" ? "agent key found" : "password found") : x.auth === "key" ? h("span", { class: "tag keep", style: "margin-left:6px" }, "key") : null))) : null,
+      p.inventory_env ? h("div", { class: "small muted" }, "Inventory var: ", h("span", { class: "mono" }, p.inventory_env)) : null,
       Object.keys(p.env).length ? h("div", { class: "small muted" }, "Env: ", h("span", { class: "mono" }, Object.keys(p.env).join(", "))) : null,
       secrets.length ? h("div", { class: "small muted" }, "Secret env: ", h("span", { class: "mono" }, secrets.join(", "))) : null,
       p.warnings.map((w) => h("div", { class: "status warn" }, w)));
