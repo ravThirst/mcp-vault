@@ -128,6 +128,14 @@ td.wrap { white-space: normal; }
 .host-item .btn { flex: none; }
 
 .client-card .change { display: flex; align-items: center; gap: 8px; padding: 4px 0; }
+.client-card .change .tag { min-width: 60px; text-align: center; }
+.client-card label.change { cursor: pointer; user-select: none; }
+.client-card .change.is-off { opacity: .55; }
+.client-card .change input[type=checkbox] { margin: 0; flex: none; }
+.client-card .client-tools { display: flex; align-items: center; gap: 10px; font-size: 12px; color: var(--muted); }
+.client-card .client-tools button { border: 0; background: none; padding: 0; color: var(--accent); cursor: pointer; font-size: 12px; }
+.client-card .client-tools button:hover { text-decoration: underline; }
+.client-card .client-tools button:disabled { opacity: .45; cursor: default; text-decoration: none; }
 .kv { display: grid; grid-template-columns: 140px 1fr; gap: 6px 12px; font-size: 13px; }
 .kv div:nth-child(odd) { color: var(--muted); }
 .kv div { overflow-wrap: anywhere; }
@@ -250,11 +258,14 @@ $("#lock-btn").addEventListener("click", async () => { await api("POST", "/api/l
 
 async function refresh() { S = await api("GET", "/api/data"); }
 
-function render() {
+function renderNav() {
   const nav = $("#nav");
   nav.replaceChildren(...TABS.map(([id, label]) => h("button", { class: id === tab ? "active" : "", onclick: () => go(id) },
     label,
     id === "apps" && S.pending_apply > 0 ? h("span", { class: "nav-badge", title: `${S.pending_apply} unapplied change(s)` }, String(S.pending_apply)) : null)));
+}
+function render() {
+  renderNav();
   const m = S.settings.auto_lock_minutes;
   $("#lock-info").textContent = m ? `Unlocked · auto-lock after ${m} min idle` : "Unlocked · no auto-lock";
   const view = $("#view");
@@ -765,31 +776,129 @@ function editHost(x, opts = {}) {
 async function viewApps(view) {
   view.append(h("div", { class: "section-head" },
     h("div", {}, h("h2", {}, "Apply to apps"),
-      h("p", { class: "muted small" }, "Writes launcher entries into each app's MCP config. Other entries are left alone. The previous file is backed up, encrypted."))));
+      h("p", { class: "muted small" }, "Check which MCP servers to include in each app, then apply. Other entries are left alone and the previous file is backed up, encrypted."))));
   const box = h("div", { class: "grid" }, h("div", { class: "muted" }, "Loading…"));
   const backups = h("div");
   view.append(box, h("div", { style: "height:24px" }), backups);
   let plan;
   try { plan = (await api("GET", "/api/clients")).clients; } catch (e) { fail(e); return; }
   const picks = {};
-  box.replaceChildren(...plan.map((c) => {
-    const pending = c.changes.filter((x) => x.action !== "keep");
-    picks[c.client] = h("input", { type: "checkbox", checked: pending.length > 0 });
-    return h("div", { class: "card client-card" },
-      h("div", { class: "card-head" }, check(h("b", {}, c.label), picks[c.client]), h("div", { class: "spacer" }),
-        pending.length ? h("span", { class: "tag update" }, `${pending.length} change${pending.length > 1 ? "s" : ""}`) : h("span", { class: "tag keep" }, "up to date")),
-      h("div", { class: "mono small muted", style: "overflow-wrap:anywhere" }, c.path, c.exists ? "" : " (will be created)"),
-      c.error ? h("div", { class: "status bad" }, c.error) : null,
-      h("div", {}, c.changes.length ? c.changes.map((x) => h("div", { class: "change" },
-        h("span", { class: "tag " + x.action }, x.action), h("span", { class: "mono" }, x.name), x.note ? h("span", { class: "muted small" }, "— " + x.note) : null))
-        : h("div", { class: "muted small" }, "No vault servers are assigned to this app.")),
-      c.unmanaged.length ? h("div", { class: "small muted" }, "Not managed by the vault (left untouched): ", h("span", { class: "mono" }, c.unmanaged.join(", "))) : null);
-  }));
+  const appChecked = {};
+  const prevPendingCount = {};
+  let op = Promise.resolve();
+  const enqueue = (fn) => { op = op.then(fn, fn); return op; };
+
+  function syncAfterToggle() {
+    renderNav();
+    renderCards();
+  }
+
+  function toggleServerClient(sid, clientId, include) {
+    return enqueue(async () => {
+      const s = S.servers.find((x) => x.id === sid);
+      if (!s) return;
+      const clients = include
+        ? (s.clients.includes(clientId) ? s.clients : [...s.clients, clientId])
+        : s.clients.filter((c) => c !== clientId);
+      try {
+        await api("POST", "/api/servers", { ...serverPayload(s), clients });
+        await refresh();
+        plan = (await api("GET", "/api/clients")).clients;
+        syncAfterToggle();
+      } catch (e) {
+        fail(e);
+        try { await refresh(); plan = (await api("GET", "/api/clients")).clients; } catch {}
+        syncAfterToggle();
+      }
+    });
+  }
+
+  function setAllClientServers(clientId, include) {
+    return enqueue(async () => {
+      const targets = S.servers.filter((s) => s.enabled && s.clients.includes(clientId) !== include);
+      if (!targets.length) return;
+      try {
+        for (const s of targets) {
+          const clients = include
+            ? [...s.clients, clientId]
+            : s.clients.filter((c) => c !== clientId);
+          await api("POST", "/api/servers", { ...serverPayload(s), clients });
+        }
+        await refresh();
+        plan = (await api("GET", "/api/clients")).clients;
+        syncAfterToggle();
+      } catch (e) {
+        fail(e);
+        try { await refresh(); plan = (await api("GET", "/api/clients")).clients; } catch {}
+        syncAfterToggle();
+      }
+    });
+  }
+
+  function renderCards() {
+    const enabledServers = S.servers.filter((s) => s.enabled);
+    const serverById = Object.fromEntries(S.servers.map((s) => [s.id, s]));
+    box.replaceChildren(...plan.map((c) => {
+      const pending = c.changes.filter((x) => x.action !== "keep");
+      const pendingCount = pending.length;
+      let checked;
+      if (!(c.client in prevPendingCount)) checked = pendingCount > 0;
+      else if (prevPendingCount[c.client] === 0 && pendingCount > 0) checked = true;
+      else if (prevPendingCount[c.client] > 0 && pendingCount === 0) checked = false;
+      else checked = Boolean(appChecked[c.client]);
+      prevPendingCount[c.client] = pendingCount;
+      appChecked[c.client] = checked;
+
+      const appCb = h("input", { type: "checkbox", checked, onchange: () => { appChecked[c.client] = appCb.checked; } });
+      picks[c.client] = appCb;
+
+      const changeByName = Object.fromEntries(c.changes.map((x) => [x.name, x]));
+      const assignedCount = enabledServers.filter((s) => s.clients.includes(c.client)).length;
+      const serverRows = enabledServers.map((s) => {
+        const assigned = s.clients.includes(c.client);
+        const ch = changeByName[s.id];
+        const cb = h("input", {
+          type: "checkbox",
+          checked: assigned,
+          disabled: Boolean(c.error),
+          onchange: () => { cb.disabled = true; toggleServerClient(s.id, c.client, cb.checked); },
+        });
+        const tag = ch ? h("span", { class: "tag " + ch.action }, ch.action) : h("span", { class: "tag keep" }, "off");
+        return h("label", { class: "change" + (!assigned && !ch ? " is-off" : "") },
+          cb, tag, h("span", { class: "mono" }, s.id),
+          ch?.note ? h("span", { class: "muted small" }, "— " + ch.note) : null);
+      });
+      const leftoverRows = c.changes
+        .filter((x) => !serverById[x.name] || !serverById[x.name].enabled)
+        .map((x) => h("div", { class: "change" },
+          h("input", { type: "checkbox", checked: false, disabled: true }),
+          h("span", { class: "tag " + x.action }, x.action),
+          h("span", { class: "mono" }, x.name),
+          h("span", { class: "muted small" }, serverById[x.name] ? "— disabled in Servers" : "— deleted from vault")));
+
+      return h("div", { class: "card client-card" },
+        h("div", { class: "card-head" }, check(h("b", {}, c.label), appCb), h("div", { class: "spacer" }),
+          pendingCount ? h("span", { class: "tag update" }, `${pendingCount} change${pendingCount > 1 ? "s" : ""}`) : h("span", { class: "tag keep" }, "up to date")),
+        h("div", { class: "mono small muted", style: "overflow-wrap:anywhere" }, c.path, c.exists ? "" : " (will be created)"),
+        c.error ? h("div", { class: "status bad" }, c.error) : null,
+        enabledServers.length > 1 && !c.error ? h("div", { class: "client-tools" },
+          h("span", {}, "Servers:"),
+          h("button", { type: "button", disabled: assignedCount === enabledServers.length, onclick: () => setAllClientServers(c.client, true) }, "All"),
+          h("button", { type: "button", disabled: assignedCount === 0, onclick: () => setAllClientServers(c.client, false) }, "None")) : null,
+        h("div", {}, (serverRows.length || leftoverRows.length)
+          ? [...serverRows, ...leftoverRows]
+          : h("div", { class: "muted small" }, "No vault servers yet.")),
+        c.unmanaged.length ? h("div", { class: "small muted" }, "Not managed by the vault (left untouched): ", h("span", { class: "mono" }, c.unmanaged.join(", "))) : null);
+    }));
+  }
+
+  renderCards();
   const applyBtn = h("button", { class: "btn primary", onclick: async () => {
     const ids = Object.entries(picks).filter(([, el]) => el.checked).map(([k]) => k);
     if (!ids.length) { toast("Select at least one app"); return; }
     applyBtn.disabled = true;
     try {
+      await op;
       const { results } = await api("POST", "/api/clients/apply", { clients: ids });
       const bad = results.filter((r) => !r.ok);
       bad.forEach((r) => toast(`${S.meta.clients[r.client].label}: ${r.error}`, true));
